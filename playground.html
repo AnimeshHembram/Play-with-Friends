@@ -1354,6 +1354,76 @@
         cursor: pointer;
       }
 
+      /* Sound: on/off switches (native checkboxes with role="switch"). */
+      .sound-section {
+        margin-top: var(--space-6);
+        padding-top: var(--space-5);
+        border-top: 1px solid var(--color-border-subtle);
+      }
+      .switch-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        min-height: var(--tap-min);
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .switch-row input {
+        flex: none;
+        position: relative;
+        width: 3rem;
+        height: 1.75rem;
+        margin: 0;
+        border: 2px solid var(--color-border);
+        border-radius: 999px;
+        background: var(--color-bg);
+        cursor: pointer;
+        appearance: none;
+        -webkit-appearance: none;
+        transition:
+          background-color var(--duration) var(--ease),
+          border-color var(--duration) var(--ease);
+      }
+      .switch-row input::before {
+        content: '';
+        position: absolute;
+        top: 50%;
+        left: 3px;
+        width: 1.125rem;
+        height: 1.125rem;
+        border-radius: 50%;
+        background: var(--color-text-muted);
+        translate: 0 -50%;
+        transition:
+          translate var(--duration) var(--ease),
+          background-color var(--duration) var(--ease);
+      }
+      .switch-row input:checked {
+        border-color: var(--color-accent-strong);
+        background: var(--color-accent);
+      }
+      .switch-row input:checked::before {
+        background: var(--color-on-accent);
+        translate: calc(3rem - 1.125rem - 10px) -50%;
+      }
+      .switch-row input:focus-visible {
+        outline: 3px solid var(--color-accent-strong);
+        outline-offset: 3px;
+      }
+      @media (forced-colors: active) {
+        .switch-row input {
+          border-color: ButtonText;
+        }
+        .switch-row input::before {
+          forced-color-adjust: none;
+          background: ButtonText;
+        }
+        .switch-row input:checked {
+          background: Highlight;
+        }
+      }
+
       .reset:hover {
         background: var(--color-border-subtle);
       }
@@ -6012,6 +6082,19 @@
 
             <button type="button" class="reset" id="reset-button">Reset to default</button>
           </section>
+
+          <section class="section sound-section" aria-labelledby="sound-title">
+            <h3 class="section-heading" id="sound-title">Sound</h3>
+            <label class="switch-row">
+              <span>Sound effects</span>
+              <input type="checkbox" role="switch" id="sfx-toggle" checked />
+            </label>
+            <label class="switch-row">
+              <span>Background music</span>
+              <input type="checkbox" role="switch" id="music-toggle" />
+            </label>
+            <p class="hint">Made by the page itself: nothing is downloaded.</p>
+          </section>
         </div>
       </div>
     </dialog>
@@ -6293,6 +6376,353 @@
       menu.addEventListener('close', () => {
         menuButton.setAttribute('aria-expanded', 'false');
         menuButton.focus();
+      });
+
+      /* ════════════════════════════════════════════════════════════════
+         PLATFORM: SOUND
+         Every sound is made by the page itself with the Web Audio API, so
+         nothing is downloaded and the file keeps working offline. Effects
+         are on by default; music is off until switched on in Settings.
+         Browsers only allow sound after a first tap or key press, so the
+         audio engine starts then. Settings last for this tab only.
+         ════════════════════════════════════════════════════════════════ */
+      const Sound = (() => {
+        const prefs = { effects: true, music: false };
+        let ctx = null;
+        let fxBus = null;
+        let musicBus = null;
+        let noiseBuffer = null;
+
+        function engine() {
+          if (ctx) return ctx;
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return null;
+          ctx = new AudioCtx();
+          const master = ctx.createDynamicsCompressor(); // keeps stacked sounds from clipping
+          master.connect(ctx.destination);
+          fxBus = ctx.createGain();
+          fxBus.gain.value = 0.55;
+          fxBus.connect(master);
+          musicBus = ctx.createGain();
+          musicBus.gain.value = 0;
+          musicBus.connect(master);
+          // One second of white noise, reused for whooshes, rattles and hats.
+          noiseBuffer = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+          const data = noiseBuffer.getChannelData(0);
+          for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+          return ctx;
+        }
+
+        /** Ready to play now? (Never creates the engine before a user gesture.) */
+        function live() {
+          return ctx && ctx.state === 'running';
+        }
+
+        function unlock() {
+          if (!engine()) return;
+          if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+          if (prefs.music) Music.start();
+        }
+        ['pointerdown', 'keydown', 'touchstart'].forEach((type) =>
+          window.addEventListener(type, unlock, { capture: true, passive: true }),
+        );
+
+        /** A shaped tone: frequency (optionally gliding), envelope, waveform. */
+        function tone(freq, dur, opts = {}) {
+          const {
+            type = 'sine',
+            gain = 0.2,
+            at = 0,
+            to = null,
+            attack = 0.005,
+            bus = fxBus,
+            filter = null,
+          } = opts;
+          const t = ctx.currentTime + at;
+          const osc = ctx.createOscillator();
+          const amp = ctx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, t);
+          if (to) osc.frequency.exponentialRampToValueAtTime(to, t + dur);
+          amp.gain.setValueAtTime(0.0001, t);
+          amp.gain.exponentialRampToValueAtTime(gain, t + attack);
+          amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+          let out = amp;
+          if (filter) {
+            const lp = ctx.createBiquadFilter();
+            lp.type = 'lowpass';
+            lp.frequency.value = filter;
+            amp.connect(lp);
+            out = lp;
+          }
+          osc.connect(amp);
+          out.connect(bus);
+          osc.start(t);
+          osc.stop(t + dur + 0.05);
+        }
+
+        /** Filtered noise: whooshes, rattles, swishes, hi-hats. */
+        function noise(dur, opts = {}) {
+          const {
+            type = 'bandpass',
+            freq = 2000,
+            to = null,
+            q = 1,
+            gain = 0.2,
+            at = 0,
+            attack = 0.005,
+            bus = fxBus,
+          } = opts;
+          const t = ctx.currentTime + at;
+          const src = ctx.createBufferSource();
+          src.buffer = noiseBuffer;
+          const filter = ctx.createBiquadFilter();
+          filter.type = type;
+          filter.Q.value = q;
+          filter.frequency.setValueAtTime(freq, t);
+          if (to) filter.frequency.exponentialRampToValueAtTime(to, t + dur);
+          const amp = ctx.createGain();
+          amp.gain.setValueAtTime(0.0001, t);
+          amp.gain.exponentialRampToValueAtTime(gain, t + attack);
+          amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+          src.connect(filter).connect(amp).connect(bus);
+          src.start(t, Math.random() * 0.5);
+          src.stop(t + dur + 0.05);
+        }
+
+        const notes = (list, step, opts) =>
+          list.forEach((f, i) =>
+            tone(f, opts.dur ?? 0.3, { ...opts, at: (opts.at ?? 0) + i * step }),
+          );
+
+        /* The effects library: short, soft, and in one musical key (C major). */
+        const EFFECTS = {
+          tap: () => tone(520, 0.06, { type: 'triangle', to: 380, gain: 0.12 }),
+          select: () => tone(880, 0.07, { gain: 0.12 }),
+          open: () => {
+            tone(440, 0.12, { to: 660, gain: 0.08 });
+            tone(660, 0.14, { to: 880, gain: 0.06, at: 0.05 });
+          },
+          tick: () => tone(1500, 0.025, { type: 'triangle', gain: 0.07 }),
+          flip: () => noise(0.18, { freq: 700, to: 3200, q: 0.8, gain: 0.18 }),
+          card: () => {
+            noise(0.16, { freq: 900, to: 4000, q: 0.7, gain: 0.14 });
+            tone(660, 0.12, { gain: 0.05, at: 0.08 });
+          },
+          chime: () =>
+            notes([523.25, 659.25, 783.99], 0.07, { type: 'triangle', gain: 0.13, dur: 0.45 }),
+          reveal: () => {
+            notes([523.25, 659.25, 783.99], 0.06, { type: 'triangle', gain: 0.12, dur: 0.3 });
+            tone(1046.5, 0.6, { type: 'triangle', gain: 0.12, at: 0.2 });
+          },
+          fanfare: () => {
+            notes([392, 523.25, 659.25, 783.99], 0.09, {
+              type: 'square',
+              gain: 0.05,
+              dur: 0.18,
+              filter: 2400,
+            });
+            tone(1046.5, 0.7, { type: 'square', gain: 0.06, at: 0.38, filter: 2400 });
+            tone(523.25, 0.7, { type: 'triangle', gain: 0.1, at: 0.38 });
+          },
+          rattle: () => {
+            for (let i = 0; i < 9; i++)
+              noise(0.05, {
+                freq: 1800 + Math.random() * 1600,
+                q: 4,
+                gain: 0.12,
+                at: i * 0.09 + Math.random() * 0.04,
+              });
+          },
+          thud: () => {
+            tone(150, 0.18, { to: 55, gain: 0.35 });
+            noise(0.06, { type: 'lowpass', freq: 900, gain: 0.12 });
+          },
+          deal: () => noise(0.05, { type: 'highpass', freq: 2600, gain: 0.05 }),
+          strike: () => noise(0.28, { freq: 600, to: 3600, q: 2, gain: 0.16 }),
+          pop: () => tone(560, 0.09, { to: 980, gain: 0.16 }),
+          success: () =>
+            notes([523.25, 659.25, 783.99, 1046.5], 0.08, {
+              type: 'triangle',
+              gain: 0.14,
+              dur: 0.35,
+            }),
+          fail: () => {
+            tone(311, 0.35, { type: 'sawtooth', to: 233, gain: 0.07, filter: 1200 });
+            tone(233, 0.5, { type: 'sawtooth', to: 175, gain: 0.07, filter: 1200, at: 0.22 });
+          },
+          beep: () => tone(988, 0.09, { type: 'square', gain: 0.06, filter: 3000 }),
+          buzzer: () => tone(196, 0.6, { type: 'sawtooth', gain: 0.1, filter: 900 }),
+        };
+
+        /** Plays one effect by name (silently does nothing if sound is off). */
+        function play(name) {
+          if (!prefs.effects || !live() || !EFFECTS[name]) return;
+          try {
+            EFFECTS[name]();
+          } catch {
+            /* audio is a nice-to-have: never break the game */
+          }
+        }
+
+        /** Ticks that slow down like an ease-out spin: n ticks over `ms`. */
+        function ticks(ms, n) {
+          if (!prefs.effects || !live()) return;
+          const count = Math.max(1, Math.min(48, Math.round(n)));
+          const total = ms / 1000;
+          for (let k = 1; k <= count; k++) {
+            const t = (1 - Math.cbrt(1 - k / count)) * total; // inverse of ease-out cubic
+            tone(1500, 0.025, { type: 'triangle', gain: 0.07, at: t });
+          }
+        }
+
+        /* ── Background music: a gentle four-chord loop, made live ──── */
+        const Music = (() => {
+          const BPM = 100;
+          const EIGHTH = 60 / BPM / 2;
+          // C – G – Am – F, one bar each (root, then chord tones for the arpeggio).
+          const BARS = [
+            { root: 130.81, chord: [261.63, 329.63, 392.0, 523.25] },
+            { root: 98.0, chord: [246.94, 293.66, 392.0, 493.88] },
+            { root: 110.0, chord: [261.63, 329.63, 440.0, 523.25] },
+            { root: 87.31, chord: [261.63, 349.23, 440.0, 523.25] },
+          ];
+          const ARP = [0, 1, 2, 3, 2, 1, 2, 1];
+          let timer = 0;
+          let step = 0;
+          let nextTime = 0;
+
+          function schedule() {
+            // Look ahead ~0.2 s and queue every eighth note that falls inside it.
+            while (nextTime < ctx.currentTime + 0.2) {
+              const bar = BARS[Math.floor(step / 8) % BARS.length];
+              const beat = step % 8;
+              const at = nextTime - ctx.currentTime;
+              const bus = musicBus;
+              if (beat === 0)
+                bar.chord.slice(0, 3).forEach((f) =>
+                  tone(f, EIGHTH * 8, {
+                    type: 'triangle',
+                    gain: 0.05,
+                    attack: 0.25,
+                    at,
+                    bus,
+                    filter: 1400,
+                  }),
+                );
+              if (beat % 4 === 0) {
+                tone(bar.root, EIGHTH * 3.5, { type: 'sine', gain: 0.22, at, bus });
+                tone(120, 0.14, { to: 50, gain: 0.25, at, bus }); // soft kick
+              }
+              if (beat % 2 === 1)
+                noise(0.04, { type: 'highpass', freq: 7000, gain: 0.05, at, bus });
+              tone(bar.chord[ARP[beat]] * 2, EIGHTH * 0.9, {
+                type: 'triangle',
+                gain: 0.035,
+                at,
+                bus,
+              });
+              nextTime += EIGHTH;
+              step++;
+            }
+          }
+
+          function start() {
+            if (!live() || timer) return;
+            musicBus.gain.cancelScheduledValues(ctx.currentTime);
+            musicBus.gain.setTargetAtTime(0.5, ctx.currentTime, 0.4); // fade in
+            nextTime = ctx.currentTime + 0.1;
+            schedule();
+            timer = setInterval(schedule, 50);
+          }
+
+          function stop() {
+            if (!timer) return;
+            clearInterval(timer);
+            timer = 0;
+            musicBus.gain.cancelScheduledValues(ctx.currentTime);
+            musicBus.gain.setTargetAtTime(0, ctx.currentTime, 0.15); // fade out
+          }
+
+          return {
+            start,
+            stop,
+            get playing() {
+              return Boolean(timer);
+            },
+          };
+        })();
+
+        // Hidden tab: pause the music (and resume when it comes back).
+        document.addEventListener('visibilitychange', () => {
+          if (!ctx) return;
+          if (document.hidden) Music.stop();
+          else if (prefs.music) Music.start();
+        });
+
+        function setEffects(on) {
+          prefs.effects = on;
+          if (on) play('select');
+        }
+
+        function setMusic(on) {
+          prefs.music = on;
+          if (on) {
+            unlock();
+            Music.start();
+          } else if (ctx) Music.stop();
+        }
+
+        return {
+          play,
+          ticks,
+          setEffects,
+          setMusic,
+          get effects() {
+            return prefs.effects;
+          },
+          get music() {
+            return prefs.music;
+          },
+          get musicPlaying() {
+            return Music.playing;
+          },
+        };
+      })();
+
+      /* Settings → Sound switches. */
+      const effectsToggle = document.getElementById('sfx-toggle');
+      const musicToggle = document.getElementById('music-toggle');
+      effectsToggle.checked = Sound.effects;
+      musicToggle.checked = Sound.music;
+      effectsToggle.addEventListener('change', () => Sound.setEffects(effectsToggle.checked));
+      musicToggle.addEventListener('change', () => Sound.setMusic(musicToggle.checked));
+
+      /* Everyday sounds, for every game at once: a soft tap for buttons, a
+         tick when a tile is picked, a rise when a popup opens. Game-specific
+         sounds (spins, rolls, reveals…) are played by each game below. */
+      document.addEventListener('click', (event) => {
+        const button = event.target.closest('button');
+        if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
+        if (button.matches('.flip-card')) return; // the card plays its own flip
+        Sound.play('tap');
+      });
+      document.addEventListener('change', (event) => {
+        const input = event.target;
+        if (
+          input.matches('.count-option input[type="radio"], .count-option input[type="checkbox"]')
+        )
+          Sound.play('select');
+      });
+      new MutationObserver((records) => {
+        for (const r of records) {
+          if (r.target.open && !r.oldValue && r.target !== menu) Sound.play('open');
+        }
+      }).observe(document.body, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['open'],
+        attributeOldValue: true,
       });
 
       /* ════════════════════════════════════════════════════════════════
@@ -6687,6 +7117,7 @@
         }
 
         function showResult(pick) {
+          Sound.play('reveal');
           const truth = pick === 'truth';
           const text = cardText(pick);
           resultWord.textContent = truth ? 'Truth!' : 'Dare!';
@@ -6726,6 +7157,7 @@
             [{ transform: `rotateY(${from}deg)` }, { transform: `rotateY(${to}deg)` }],
             { duration: SPIN_MS, easing: 'cubic-bezier(0.1, 0.75, 0.2, 1)' },
           );
+          Sound.ticks(SPIN_MS, (to - from) / 180); // a tick for every half turn
           state.animation.onfinish = () => {
             state.animation = null;
             setSpinning(false);
@@ -6980,6 +7412,7 @@
           card.addEventListener('click', () => {
             const show = card.getAttribute('aria-pressed') !== 'true';
             if (show) card.querySelector('.face-text').textContent = cardText(card.dataset.card);
+            Sound.play('flip');
             setFlipped(card, show);
           });
         }
@@ -7171,10 +7604,12 @@
             tray.removeAttribute('data-rolling');
             tray.offsetWidth; // restart the hop animation
             tray.setAttribute('data-rolling', '');
+            Sound.play('rattle');
           }
 
           Promise.all(landed).then(() => {
             if (generation !== state.generation) return; // tray was rebuilt meanwhile
+            Sound.play('thud');
             tray.removeAttribute('data-rolling');
             state.rolling = false;
             state.rolled = true;
@@ -7471,6 +7906,7 @@
             game.rolling = false;
             stage.removeAttribute('data-rolling');
             showNumber(final);
+            Sound.play('chime');
             stage.removeAttribute('data-landed');
             void stage.offsetWidth; // restart the landing pop
             stage.setAttribute('data-landed', '');
@@ -7493,6 +7929,7 @@
             if (token !== game.token) return;
             if (i === delays.length) return land();
             showNumber(randomUpTo(game.max));
+            Sound.play('tick');
             setTimeout(tick, delays[i++]);
           };
           tick();
@@ -7633,6 +8070,7 @@
           announcer.textContent = '';
           const finish = () => {
             if (token !== wheel.token) return;
+            Sound.play('chime');
             setWheelBusy(false);
             wheelResultText.textContent = wheel.options[winner];
             wheelResult.hidden = false;
@@ -7646,6 +8084,7 @@
           setWheelBusy(true);
           void wheelSvg.getBoundingClientRect(); // make sure the browser starts from the current angle
           setWheelRotation(wheel.rotation, true);
+          Sound.ticks(WHEEL_SPIN_MS, (turns * 360 + delta) / sliceDeg); // a tick per slice passed
           setTimeout(finish, WHEEL_SPIN_MS + 60);
         }
 
@@ -8076,6 +8515,7 @@
         }
 
         function finishDeal(quiet = false) {
+          if (!quiet) Sound.play('chime');
           setDealBusy(false);
           dealDeck.dataset.empty = '';
           dealDeckCount.textContent = '0';
@@ -8115,6 +8555,7 @@
           plan.forEach(({ seat }, k) => {
             setTimeout(() => {
               if (token !== dealt.token) return;
+              Sound.play('deal');
               dealDeckCount.textContent = String(51 - k);
               if (k === 51) dealDeck.dataset.empty = '';
               const target = dealSeats.children[seat].firstElementChild;
@@ -8247,7 +8688,10 @@
           svg.setAttribute('viewBox', '0 0 100 100');
           svg.setAttribute('preserveAspectRatio', 'none');
           svg.setAttribute('aria-hidden', 'true');
-          if (animate) svg.dataset.new = '';
+          if (animate) {
+            svg.dataset.new = '';
+            Sound.play('strike');
+          }
           const line = document.createElementNS(SVG_NS, 'line');
           [
             ['x1', '6'],
@@ -9133,6 +9577,7 @@
           state.voted++;
           choices.replaceChildren(); // the choice leaves the page
           announcer.textContent = 'Vote saved.';
+          Sound.play('pop');
           afterVoter();
           primary.focus();
         }
@@ -9160,6 +9605,7 @@
 
         function showResults() {
           setPhase('results');
+          Sound.play('fanfare');
           state.rounds++;
           state.votes.forEach((n, player) =>
             state.tally.set(player, (state.tally.get(player) ?? 0) + n),
@@ -10025,6 +10471,7 @@
           state.word = nextWord();
           secretLabel.textContent = wordLabel(state.word);
           secretText.textContent = state.word.text;
+          Sound.play('card');
           show({ stageOn: false, secretOn: true });
           setButtons('Skip word', 'Start timer');
           announcer.textContent = '';
@@ -10039,6 +10486,8 @@
           setButtons('Give up', 'Guessed it!');
           state.endsAt = performance.now() + state.seconds * 1000;
           state.announcedTen = false;
+          state.lastBeep = null;
+          Sound.play('pop'); // go!
           tick();
           state.timer = setInterval(tick, 250);
           announcer.textContent = `Go! ${state.seconds} seconds.`;
@@ -10057,6 +10506,12 @@
             state.announcedTen = true;
             announcer.textContent = '10 seconds left!';
           }
+          // Last five seconds: one beep per second.
+          const secs = Math.ceil(left / 1000);
+          if (secs >= 1 && secs <= 5 && secs !== state.lastBeep) {
+            state.lastBeep = secs;
+            Sound.play('beep');
+          }
           if (left <= 0) finishRound(null, 'time');
         }
 
@@ -10071,6 +10526,7 @@
           stopTimer();
           state.phase = 'result';
           const answer = state.word.text;
+          Sound.play(guesser ? 'success' : reason === 'time' ? 'buzzer' : 'fail');
           if (guesser) {
             addPoint(guesser);
             addPoint(state.actor);
@@ -10850,6 +11306,7 @@
         }
 
         function ask() {
+          Sound.play('card');
           const restarted = draw();
           state.number += 1;
           label.textContent = `Question ${state.number} · ${LEVEL_NAMES[state.level]}`;
@@ -11206,6 +11663,7 @@
             stage.removeAttribute('data-rolling');
             state.letter = final;
             showLetter(final);
+            Sound.play('chime');
             stage.removeAttribute('data-landed');
             void stage.offsetWidth; // restart the landing pop
             stage.setAttribute('data-landed', '');
@@ -11221,6 +11679,7 @@
             if (token !== state.token) return;
             if (i === delays.length) return land();
             showLetter(LETTERS[randomUpTo(26) - 1]);
+            Sound.play('tick');
             setTimeout(tick, delays[i++]);
           };
           tick();
@@ -11240,6 +11699,7 @@
           seatLine.hidden = false;
           questionText.textContent = state.question;
           questionCard.hidden = false;
+          Sound.play('card');
           primary.textContent = 'Next player';
           showWhoAsks();
           announcer.textContent = `${questionLabel.textContent}: ${state.question} ${whoLine.textContent}`;
